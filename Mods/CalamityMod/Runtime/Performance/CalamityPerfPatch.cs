@@ -70,6 +70,9 @@ internal static partial class CalamityPerfPatch
     private static readonly bool[] PixelLayerHasContent = new bool[PixelLayerCount];
     private static readonly Func<RenderTarget2D?>?[] PixelTargetGetters = new Func<RenderTarget2D?>?[PixelLayerCount];
     private static Type? _pixelRendererInterface;
+    private static Func<object, bool>? _isPixelRenderer;
+    private static bool[] _pixelProjMask = Array.Empty<bool>();
+    private static bool[] _pixelNpcMask = Array.Empty<bool>();
     private static Func<object, int>? _getPixelLayerMask;
     private static Action<object, SpriteBatch, int>? _renderPixelatedPrimitives;
     private static Action<bool>? _setPixelCurrentlyRendering;
@@ -78,6 +81,7 @@ internal static partial class CalamityPerfPatch
     internal static bool IsPixelationHookActive => _pixelationHookActive;
 
     // ---- GeneralParticleHandler state ----
+    private const int MaxPooledPixelatedDrawers = 32;
     private static readonly object ParticleSyncLock = new();
     private static Func<IList?>? _getActiveParticles;
     private static Func<IList?>? _getParticlesToKill;
@@ -95,6 +99,7 @@ internal static partial class CalamityPerfPatch
     private static Action<object>? _cachedQueueClear;
     private static readonly Dictionary<Type, Action<object>?> QueueClearCache = new();
     private static Action<Action<Matrix>, int, BlendState?>? _addPixelatedDrawer;
+    private static readonly List<PixelatedParticleDrawerSlot> PixelatedDrawerPool = new(16);
     private static readonly HashSet<object> DeadParticlesSet = new(ReferenceEqualityComparer.Instance);
     private static readonly List<object> DeadCollectionCleanupScratch = new(16);
     private static readonly List<(BlendState Blend, IList List)> DrawBlendScratch = new(4);
@@ -105,6 +110,7 @@ internal static partial class CalamityPerfPatch
     private static readonly Dictionary<Type, Action<IDictionary, List<(Effect Effect, BlendState Blend, IList List)>>?> TypedShaderSnapshotters = new();
     private static readonly Dictionary<Type, Action<IDictionary, HashSet<object>>?> TypedBlendCompactors = new();
     private static readonly Dictionary<Type, Action<IDictionary, HashSet<object>>?> TypedShaderCompactors = new();
+    private static readonly Dictionary<Type, Action<IDictionary, bool, Action<object, bool, int>>?> TypedSpawnQueueDrainers = new();
 
     // ---- MetaballManager state ----
     private static IList? _metaballsList;
@@ -204,6 +210,9 @@ internal static partial class CalamityPerfPatch
         }
 
         _pixelRendererInterface = null;
+        _isPixelRenderer = null;
+        _pixelProjMask = Array.Empty<bool>();
+        _pixelNpcMask = Array.Empty<bool>();
         _getPixelLayerMask = null;
         _renderPixelatedPrimitives = null;
         _setPixelCurrentlyRendering = null;
@@ -225,6 +234,16 @@ internal static partial class CalamityPerfPatch
         _cachedQueueClear = null;
         QueueClearCache.Clear();
         _addPixelatedDrawer = null;
+        lock (PixelatedDrawerPool)
+        {
+            for (int i = 0; i < PixelatedDrawerPool.Count; i++)
+            {
+                PixelatedDrawerPool[i].List = null;
+                PixelatedDrawerPool[i].InUse = false;
+            }
+
+            PixelatedDrawerPool.Clear();
+        }
         DeadParticlesSet.Clear();
         DeadCollectionCleanupScratch.Clear();
         DrawBlendScratch.Clear();
@@ -235,6 +254,7 @@ internal static partial class CalamityPerfPatch
         TypedShaderSnapshotters.Clear();
         TypedBlendCompactors.Clear();
         TypedShaderCompactors.Clear();
+        TypedSpawnQueueDrainers.Clear();
 
         _metaballsList = null;
         _getMetaballAnythingToDraw = null;

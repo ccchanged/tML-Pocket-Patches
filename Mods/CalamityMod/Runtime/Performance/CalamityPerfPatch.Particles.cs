@@ -1,5 +1,6 @@
 using System.Collections;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using MonoMod.Cil;
@@ -158,10 +159,107 @@ internal static partial class CalamityPerfPatch
         return count;
     }
 
+    internal sealed class PixelatedParticleDrawerSlot
+    {
+        public readonly Action<Matrix> Callback;
+        public IList? List;
+        public int Layer;
+        public bool InUse;
+
+        public PixelatedParticleDrawerSlot()
+        {
+            Callback = Invoke;
+        }
+
+        private void Invoke(Matrix _)
+        {
+            IList? list;
+            int layer;
+            lock (PixelatedDrawerPool)
+            {
+                list = List;
+                layer = Layer;
+                List = null;
+                InUse = false;
+            }
+
+            Func<object, int>? getLayer = _getParticleDrawLayer;
+            Action<object>? drawInst = _drawParticleInstance;
+            if (list is null || getLayer is null || drawInst is null)
+            {
+                return;
+            }
+
+            int n = list.Count;
+            for (int i = 0; i < n && i < list.Count; i++)
+            {
+                object? p = list[i];
+                if (p is not null && getLayer(p) == layer)
+                {
+                    drawInst(p);
+                }
+            }
+        }
+    }
+
+    internal static PixelatedParticleDrawerSlot RentPixelatedParticleDrawer(IList list, int drawLayer)
+    {
+        lock (PixelatedDrawerPool)
+        {
+            for (int i = 0; i < PixelatedDrawerPool.Count; i++)
+            {
+                PixelatedParticleDrawerSlot slot = PixelatedDrawerPool[i];
+                if (!slot.InUse)
+                {
+                    slot.InUse = true;
+                    slot.List = list;
+                    slot.Layer = drawLayer;
+                    return slot;
+                }
+            }
+
+            var created = new PixelatedParticleDrawerSlot
+            {
+                InUse = true,
+                List = list,
+                Layer = drawLayer,
+            };
+            if (PixelatedDrawerPool.Count < MaxPooledPixelatedDrawers)
+            {
+                PixelatedDrawerPool.Add(created);
+            }
+
+            return created;
+        }
+    }
+
+    internal static void ReleasePixelatedParticleDrawer(PixelatedParticleDrawerSlot slot)
+    {
+        lock (PixelatedDrawerPool)
+        {
+            slot.List = null;
+            slot.InUse = false;
+        }
+    }
+
+    private static void ReleaseAllPixelatedParticleDrawers()
+    {
+        lock (PixelatedDrawerPool)
+        {
+            for (int i = 0; i < PixelatedDrawerPool.Count; i++)
+            {
+                PixelatedParticleDrawerSlot slot = PixelatedDrawerPool[i];
+                slot.List = null;
+                slot.InUse = false;
+            }
+        }
+    }
+
     private static void OnParticleHandlerWorldUnload(Action<object> orig, object self)
     {
         lock (ParticleSyncLock)
         {
+            ReleaseAllPixelatedParticleDrawers();
             orig(self);
         }
     }
@@ -416,20 +514,16 @@ internal static partial class CalamityPerfPatch
                         continue;
                     }
 
-                    IList capturedList = list;
-                    int capturedLayer = drawLayer;
-                    addDrawer(_ =>
+                    PixelatedParticleDrawerSlot slot = RentPixelatedParticleDrawer(list, drawLayer);
+                    try
                     {
-                        int n = capturedList.Count;
-                        for (int i = 0; i < n && i < capturedList.Count; i++)
-                        {
-                            object? p = capturedList[i];
-                            if (p is not null && getLayer(p) == capturedLayer)
-                            {
-                                drawInst(p);
-                            }
-                        }
-                    }, drawLayer, blend);
+                        addDrawer(slot.Callback, drawLayer, blend);
+                    }
+                    catch
+                    {
+                        ReleasePixelatedParticleDrawer(slot);
+                        throw;
+                    }
                     continue;
                 }
 
@@ -693,6 +787,13 @@ internal static partial class CalamityPerfPatch
             return;
         }
 
+        Action<IDictionary, bool, Action<object, bool, int>>? typed = GetTypedSpawnQueueDrainer(queueDict.GetType());
+        if (typed is not null)
+        {
+            typed(queueDict, pixelated, spawn);
+            return;
+        }
+
         IDictionaryEnumerator e = queueDict.GetEnumerator();
         while (e.MoveNext())
         {
@@ -715,6 +816,82 @@ internal static partial class CalamityPerfPatch
 
                 Action<object>? clearQueue = GetOrCompileQueueClear(col.GetType());
                 clearQueue?.Invoke(col);
+
+                for (int i = 0; i < DeadCollectionCleanupScratch.Count; i++)
+                {
+                    spawn(DeadCollectionCleanupScratch[i], pixelated, layerVal);
+                }
+            }
+            finally
+            {
+                DeadCollectionCleanupScratch.Clear();
+            }
+        }
+    }
+
+    private static Action<IDictionary, bool, Action<object, bool, int>>? GetTypedSpawnQueueDrainer(Type dictType)
+    {
+        if (TypedSpawnQueueDrainers.TryGetValue(dictType, out var cached))
+        {
+            return cached;
+        }
+
+        Action<IDictionary, bool, Action<object, bool, int>>? built = null;
+        if (dictType.IsGenericType && dictType.GetGenericTypeDefinition() == typeof(Dictionary<,>))
+        {
+            Type[] args = dictType.GetGenericArguments();
+            Type keyType = args[0];
+            Type valType = args[1];
+            bool supportedKey = keyType == typeof(int) ||
+                (keyType.IsEnum && Enum.GetUnderlyingType(keyType) == typeof(int));
+            if (supportedKey &&
+                valType.IsGenericType &&
+                valType.GetGenericTypeDefinition() == typeof(Queue<>))
+            {
+                Type elemType = valType.GetGenericArguments()[0];
+                if (!elemType.IsValueType)
+                {
+                    MethodInfo m = typeof(CalamityPerfPatch)
+                        .GetMethod(nameof(DrainSpawnQueueTyped), BindingFlags.Static | BindingFlags.NonPublic)!
+                        .MakeGenericMethod(keyType, elemType);
+                    built = (Action<IDictionary, bool, Action<object, bool, int>>)Delegate.CreateDelegate(
+                        typeof(Action<IDictionary, bool, Action<object, bool, int>>), m);
+                }
+            }
+        }
+
+        TypedSpawnQueueDrainers[dictType] = built;
+        return built;
+    }
+
+    private static void DrainSpawnQueueTyped<TLayer, TParticle>(
+        IDictionary raw,
+        bool pixelated,
+        Action<object, bool, int> spawn)
+        where TLayer : struct
+        where TParticle : class
+    {
+        var dict = (Dictionary<TLayer, Queue<TParticle>>)raw;
+        foreach (KeyValuePair<TLayer, Queue<TParticle>> kv in dict)
+        {
+            Queue<TParticle>? queue = kv.Value;
+            if (queue is null || queue.Count == 0)
+            {
+                continue;
+            }
+
+            TLayer key = kv.Key;
+            int layerVal = Unsafe.As<TLayer, int>(ref key);
+            try
+            {
+                while (queue.Count > 0)
+                {
+                    TParticle? item = queue.Dequeue();
+                    if (item is not null)
+                    {
+                        DeadCollectionCleanupScratch.Add(item);
+                    }
+                }
 
                 for (int i = 0; i < DeadCollectionCleanupScratch.Count; i++)
                 {

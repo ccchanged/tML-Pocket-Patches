@@ -89,6 +89,7 @@ internal static class Program
         TestOverrideDispatch();
         TestFrameState();
         TestFancyLightingAndWarmupFixes();
+        TestModHotPathCpuGcOptimizations();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -2636,6 +2637,165 @@ internal static class Program
                ReferenceEquals(shaderSnap[0].Effect, customEffect) &&
                ReferenceEquals(shaderSnap[0].Blend, BlendState.AlphaBlend),
             "Typed Calamity shader snapshotter must return only non-empty buckets.");
+    }
+
+    private interface IFakePixelRenderer { }
+    private sealed class FakePixelRenderer : IFakePixelRenderer { }
+    private sealed class FakePlainEntity { }
+    private enum FakeDrawLayer { BeforeNpcs = 4, AfterProjectiles = 32 }
+    private sealed class FakeParticleEntry(int layer)
+    {
+        public int Layer { get; } = layer;
+    }
+
+    private static void TestModHotPathCpuGcOptimizations()
+    {
+        static string[] MethodCalls(Type owner, string name)
+        {
+            MethodInfo method = owner.GetMethod(name, PrivateStatic)!;
+            using var body = new MonoMod.Utils.DynamicMethodDefinition(method);
+            return body.Definition.Body.Instructions
+                .Select(i => i.Operand)
+                .OfType<Mono.Cecil.MethodReference>()
+                .Select(m => m.Name)
+                .ToArray();
+        }
+
+        // 1. Precomputed pixelation type masks and compiled isinst checks (Calamity + Luminance).
+        var fakePixel = new FakePixelRenderer();
+        var fakePlain = new FakePlainEntity();
+        object? TemplateLookup(int id) => id switch
+        {
+            1 => fakePixel, // below startId: must stay false
+            5 => fakePixel,
+            6 => fakePlain,
+            _ => null,
+        };
+
+        Assert(CalamityPerfPatch.BuildPixelRendererMask(typeof(IFakePixelRenderer), 4, 4, TemplateLookup).Length == 0,
+            "Calamity pixelation mask must return empty when totalCount <= startId.");
+        bool[] calMask = CalamityPerfPatch.BuildPixelRendererMask(typeof(IFakePixelRenderer), 4, 8, TemplateLookup);
+        Assert(calMask.Length == 8 && !calMask[1] && calMask[5] && !calMask[6] && !calMask[7],
+            "Calamity pixelation mask must only flag modded types implementing the pixelation interface.");
+
+        Assert(LuminancePerfPatch.BuildPixelRendererMask(typeof(IFakePixelRenderer), 4, 4, TemplateLookup).Length == 0,
+            "Luminance pixelation mask must return empty when totalCount <= startId.");
+        bool[] lumMask = LuminancePerfPatch.BuildPixelRendererMask(typeof(IFakePixelRenderer), 4, 8, TemplateLookup);
+        Assert(lumMask.Length == 8 && !lumMask[1] && lumMask[5] && !lumMask[6] && !lumMask[7],
+            "Luminance pixelation mask must only flag modded types implementing the pixelation interface.");
+
+        Func<object, bool> calIsInst = CalamityPerfPatch.CompileIsInstanceOf(typeof(IFakePixelRenderer));
+        Func<object, bool> lumIsInst = LuminancePerfPatch.EmitIsInstanceOf(typeof(IFakePixelRenderer));
+        Assert(calIsInst(fakePixel) && !calIsInst(fakePlain) && !calIsInst(null!),
+            "Calamity compiled isinst must match implementers and reject non-implementers/null.");
+        Assert(lumIsInst(fakePixel) && !lumIsInst(fakePlain) && !lumIsInst(null!),
+            "Luminance compiled isinst must match implementers and reject non-implementers/null.");
+
+        // 2. Calamity pixelated particle drawer pooling (reuse, concurrency, exception safety, unload cleanup).
+        FieldInfo getLayerField = typeof(CalamityPerfPatch).GetField("_getParticleDrawLayer", PrivateStatic)!;
+        FieldInfo drawInstField = typeof(CalamityPerfPatch).GetField("_drawParticleInstance", PrivateStatic)!;
+        object? prevGetLayer = getLayerField.GetValue(null);
+        object? prevDrawInst = drawInstField.GetValue(null);
+        try
+        {
+            var drawn = new List<object>();
+            getLayerField.SetValue(null, (Func<object, int>)(p => ((FakeParticleEntry)p).Layer));
+            drawInstField.SetValue(null, (Action<object>)(p => drawn.Add(p)));
+
+            var pA = new FakeParticleEntry(4);
+            var pB = new FakeParticleEntry(32);
+            var list = new List<object> { pA, pB };
+
+            CalamityPerfPatch.PixelatedParticleDrawerSlot s1 = CalamityPerfPatch.RentPixelatedParticleDrawer(list, 4);
+            CalamityPerfPatch.PixelatedParticleDrawerSlot s2 = CalamityPerfPatch.RentPixelatedParticleDrawer(list, 32);
+            Assert(!ReferenceEquals(s1, s2) && s1.InUse && s2.InUse,
+                "Concurrent in-flight pixelated particle drawers must rent distinct slots.");
+
+            s1.Callback(Matrix.Identity);
+            Assert(drawn.Count == 1 && ReferenceEquals(drawn[0], pA) && !s1.InUse && s1.List is null,
+                "Invoking a pooled pixelated drawer must render matching layer entries and clear/release the slot.");
+
+            CalamityPerfPatch.PixelatedParticleDrawerSlot reused = CalamityPerfPatch.RentPixelatedParticleDrawer(list, 4);
+            Assert(ReferenceEquals(reused, s1) && reused.InUse,
+                "Released pixelated drawer slot must be reused on the next rent without allocating.");
+
+            CalamityPerfPatch.ReleasePixelatedParticleDrawer(reused);
+            CalamityPerfPatch.ReleasePixelatedParticleDrawer(s2);
+            Assert(!reused.InUse && reused.List is null && !s2.InUse && s2.List is null,
+                "Manual release must clear references and mark slots reusable.");
+        }
+        finally
+        {
+            getLayerField.SetValue(null, prevGetLayer);
+            drawInstField.SetValue(null, prevDrawInst);
+        }
+
+        // 3. Calamity typed DrainSpawnQueue with enum keys, FIFO ordering, re-entrancy, and throw safety.
+        MethodInfo drainMethod = typeof(CalamityPerfPatch).GetMethod("DrainSpawnQueue", PrivateStatic)!;
+        var enumQueue = new Queue<FakeParticleEntry>();
+        var firstEntry = new FakeParticleEntry(4);
+        var secondEntry = new FakeParticleEntry(4);
+        var reentrantEntry = new FakeParticleEntry(4);
+        enumQueue.Enqueue(firstEntry);
+        enumQueue.Enqueue(secondEntry);
+        var enumDict = new Dictionary<FakeDrawLayer, Queue<FakeParticleEntry>>
+        {
+            [FakeDrawLayer.BeforeNpcs] = enumQueue,
+        };
+        var spawned = new List<(object Item, bool Pixelated, int Layer)>();
+        Action<object, bool, int> recordSpawn = (item, pix, layer) =>
+        {
+            spawned.Add((item, pix, layer));
+            if (ReferenceEquals(item, firstEntry))
+            {
+                enumQueue.Enqueue(reentrantEntry);
+            }
+        };
+        drainMethod.Invoke(null, [enumDict, true, recordSpawn]);
+        Assert(spawned.Count == 2 &&
+               ReferenceEquals(spawned[0].Item, firstEntry) &&
+               ReferenceEquals(spawned[1].Item, secondEntry) &&
+               spawned[0].Pixelated &&
+               spawned[0].Layer == (int)FakeDrawLayer.BeforeNpcs &&
+               enumQueue.Count == 1 &&
+               ReferenceEquals(enumQueue.Peek(), reentrantEntry),
+            "Typed enum-keyed DrainSpawnQueue must preserve FIFO order, int enum value, and keep re-entrant spawns queued for next tick.");
+
+        // 4. Call-site verification: no reflection IsInstanceOfType / GetValue, lazy GetRenderTargets guards.
+        Assert(!MethodCalls(typeof(CalamityPerfPatch), "OnDrawPixelTargets").Contains("IsInstanceOfType"),
+            "Calamity OnDrawPixelTargets must not call Type.IsInstanceOfType per frame.");
+        Assert(!MethodCalls(typeof(LuminancePerfPatch), "OnPixelDrawToTargets").Contains("IsInstanceOfType"),
+            "Luminance OnPixelDrawToTargets must not call Type.IsInstanceOfType per frame.");
+        string[] lumPixelOuterCalls = MethodCalls(typeof(LuminancePerfPatch), "OnPixelDrawToTargets");
+        string[] lumPixelLayerCalls = MethodCalls(typeof(LuminancePerfPatch), "DrawPixelLayerIfNonEmpty");
+        Assert(!lumPixelOuterCalls.Contains("GetRenderTargets") &&
+               lumPixelLayerCalls.Contains("DeviceRenderTargetCountRef") &&
+               lumPixelLayerCalls.Contains("GetRenderTargets"),
+            "Luminance pixelation must lazily capture GetRenderTargets inside DrawPixelLayerIfNonEmpty only when RTs are bound.");
+
+        string[] lumMetaCalls = MethodCalls(typeof(LuminancePerfPatch), "OnPrepareMetaballTargets");
+        Assert(lumMetaCalls.Contains("DeviceRenderTargetCountRef") && lumMetaCalls.Contains("SetRenderTarget"),
+            "Luminance OnPrepareMetaballTargets must guard GetRenderTargets with DeviceRenderTargetCountRef and restore backbuffer via SetRenderTarget(null).");
+
+        Assert(!MethodCalls(typeof(LuminancePerfPatch), "OnHandleTargetUpdateLoop").Contains("GetValue"),
+            "Luminance OnHandleTargetUpdateLoop must use a compiled static event getter instead of FieldInfo.GetValue.");
+
+        // 5. Luminance trail fraction & wrap equivalence (bit-exact with scaled % 1f and (idx + 1) % count).
+        foreach (int validCount in new[] { 5, 16, 64, 513, 1999 })
+        {
+            float lastIndexF = validCount - 1f;
+            int points = Math.Min(validCount * 2, 1999);
+            for (int i = 0; i < points; i++)
+            {
+                float t = (float)i / points;
+                float scaled = t * lastIndexF;
+                int idx = (int)scaled;
+                float fastAmount = scaled - idx;
+                float refAmount = scaled % 1f;
+                Assert(BitConverter.SingleToInt32Bits(fastAmount) == BitConverter.SingleToInt32Bits(refAmount),
+                    $"Smooth trail fraction mismatch at validCount={validCount}, i={i}: {fastAmount} vs {refAmount}.");
+            }
+        }
     }
 
     private static void Assert(bool condition, string message)

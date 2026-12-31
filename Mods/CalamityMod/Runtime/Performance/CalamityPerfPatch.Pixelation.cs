@@ -5,6 +5,7 @@ using Microsoft.Xna.Framework.Graphics;
 using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using Terraria;
+using Terraria.ID;
 using Terraria.ModLoader;
 using CecilOpCodes = Mono.Cecil.Cil.OpCodes;
 
@@ -68,6 +69,9 @@ internal static partial class CalamityPerfPatch
             }
 
             _pixelRendererInterface = ifaceType;
+            _isPixelRenderer = CompileIsInstanceOf(ifaceType);
+            _pixelProjMask = BuildPixelRendererProjMask(ifaceType);
+            _pixelNpcMask = BuildPixelRendererNpcMask(ifaceType);
             _getPixelLayerMask = CompileInstanceIntGetter(ifaceType, layerProp.GetGetMethod(true)!);
             _renderPixelatedPrimitives = CompileRenderPixelatedPrimitives(ifaceType, renderMethod, drawLayerType);
             _setPixelCurrentlyRendering = (Action<bool>)Delegate.CreateDelegate(
@@ -109,6 +113,50 @@ internal static partial class CalamityPerfPatch
         {
             Console.WriteLine($"[MobilePerfCalamity] pixelSkip skipped: {ex.Message}");
             return false;
+        }
+    }
+
+    internal static bool[] BuildPixelRendererMask(Type ifaceType, int startId, int totalCount, Func<int, object?> getTemplate)
+    {
+        if (totalCount <= startId)
+        {
+            return Array.Empty<bool>();
+        }
+
+        var mask = new bool[totalCount];
+        for (int t = startId; t < totalCount; t++)
+        {
+            object? template = getTemplate(t);
+            if (template is not null && ifaceType.IsInstanceOfType(template))
+            {
+                mask[t] = true;
+            }
+        }
+
+        return mask;
+    }
+
+    private static bool[] BuildPixelRendererProjMask(Type ifaceType)
+    {
+        try
+        {
+            return BuildPixelRendererMask(ifaceType, ProjectileID.Count, ProjectileLoader.ProjectileCount, ProjectileLoader.GetProjectile);
+        }
+        catch
+        {
+            return Array.Empty<bool>();
+        }
+    }
+
+    private static bool[] BuildPixelRendererNpcMask(Type ifaceType)
+    {
+        try
+        {
+            return BuildPixelRendererMask(ifaceType, NPCID.Count, NPCLoader.NPCCount, NPCLoader.GetNPC);
+        }
+        catch
+        {
+            return Array.Empty<bool>();
         }
     }
 
@@ -155,10 +203,11 @@ internal static partial class CalamityPerfPatch
         }
 
         Type? iface = _pixelRendererInterface;
+        Func<object, bool>? isPixelRenderer = _isPixelRenderer;
         Func<object, int>? getMask = _getPixelLayerMask;
         Action<object, SpriteBatch, int>? renderPrim = _renderPixelatedPrimitives;
         Action<bool>? setCurr = _setPixelCurrentlyRendering;
-        if (iface is null || getMask is null || renderPrim is null || setCurr is null)
+        if (iface is null || isPixelRenderer is null || getMask is null || renderPrim is null || setCurr is null)
         {
             Array.Fill(PixelLayerHasContent, true);
             orig(self);
@@ -172,11 +221,19 @@ internal static partial class CalamityPerfPatch
         }
 
         bool anyQueued = false;
+        bool[] projMask = _pixelProjMask;
+        int projMaskLen = projMask.Length;
 
         foreach (Projectile proj in Main.ActiveProjectiles)
         {
+            int type = proj.type;
+            if ((uint)type < (uint)projMaskLen && !projMask[type])
+            {
+                continue;
+            }
+
             ModProjectile? mp = proj.ModProjectile;
-            if (mp is not null && iface.IsInstanceOfType(mp))
+            if (mp is not null && isPixelRenderer(mp))
             {
                 int mask = getMask(mp);
                 if (mask != 0)
@@ -186,10 +243,19 @@ internal static partial class CalamityPerfPatch
             }
         }
 
+        bool[] npcMask = _pixelNpcMask;
+        int npcMaskLen = npcMask.Length;
+
         foreach (NPC npc in Main.ActiveNPCs)
         {
+            int type = npc.type;
+            if ((uint)type < (uint)npcMaskLen && !npcMask[type])
+            {
+                continue;
+            }
+
             ModNPC? mn = npc.ModNPC;
-            if (mn is not null && iface.IsInstanceOfType(mn))
+            if (mn is not null && isPixelRenderer(mn))
             {
                 int mask = getMask(mn);
                 if (mask != 0)
@@ -206,12 +272,6 @@ internal static partial class CalamityPerfPatch
 
         GraphicsDevice gd = Main.instance.GraphicsDevice;
         RenderTargetBinding[]? savedTargets = null;
-        bool hadRt = DeviceRenderTargetCountRef(gd) > 0;
-        if (hadRt)
-        {
-            savedTargets = gd.GetRenderTargets();
-        }
-
         bool swappedAny = false;
         setCurr(true);
         try
@@ -230,7 +290,14 @@ internal static partial class CalamityPerfPatch
                     continue;
                 }
 
-                swappedAny = true;
+                if (!swappedAny)
+                {
+                    swappedAny = true;
+                    if (DeviceRenderTargetCountRef(gd) > 0)
+                    {
+                        savedTargets = gd.GetRenderTargets();
+                    }
+                }
                 gd.SetRenderTarget(rt);
                 gd.Clear(Color.Transparent);
 

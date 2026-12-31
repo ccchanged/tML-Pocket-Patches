@@ -4,6 +4,7 @@ using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Graphics;
 using MonoMod.RuntimeDetour;
 using Terraria;
+using Terraria.ID;
 using Terraria.ModLoader;
 
 namespace MobileLauncher.Patches.Performance;
@@ -64,6 +65,9 @@ internal static partial class LuminancePerfPatch
             }
 
             _pixelRendererInterface = ifaceType;
+            _isPixelRenderer = EmitIsInstanceOf(ifaceType);
+            _pixelProjMask = BuildPixelRendererProjMask(ifaceType);
+            _pixelNpcMask = BuildPixelRendererNpcMask(ifaceType);
             _pixelCustomActions = customDict;
             _getPixelLayer = EmitInterfaceIntGetter(ifaceType, layerGetter);
             _renderPixelatedPrimitives = EmitInterfaceSpriteBatchCall(ifaceType, renderMethod);
@@ -85,6 +89,50 @@ internal static partial class LuminancePerfPatch
         }
     }
 
+    internal static bool[] BuildPixelRendererMask(Type ifaceType, int startId, int totalCount, Func<int, object?> getTemplate)
+    {
+        if (totalCount <= startId)
+        {
+            return Array.Empty<bool>();
+        }
+
+        var mask = new bool[totalCount];
+        for (int t = startId; t < totalCount; t++)
+        {
+            object? template = getTemplate(t);
+            if (template is not null && ifaceType.IsInstanceOfType(template))
+            {
+                mask[t] = true;
+            }
+        }
+
+        return mask;
+    }
+
+    private static bool[] BuildPixelRendererProjMask(Type ifaceType)
+    {
+        try
+        {
+            return BuildPixelRendererMask(ifaceType, ProjectileID.Count, ProjectileLoader.ProjectileCount, ProjectileLoader.GetProjectile);
+        }
+        catch
+        {
+            return Array.Empty<bool>();
+        }
+    }
+
+    private static bool[] BuildPixelRendererNpcMask(Type ifaceType)
+    {
+        try
+        {
+            return BuildPixelRendererMask(ifaceType, NPCID.Count, NPCLoader.NPCCount, NPCLoader.GetNPC);
+        }
+        catch
+        {
+            return Array.Empty<bool>();
+        }
+    }
+
     private static void OnPixelDrawToTargets(
         Action<object, On_Main.orig_CheckMonoliths> orig,
         object self,
@@ -101,10 +149,11 @@ internal static partial class LuminancePerfPatch
         }
 
         Type? iface = _pixelRendererInterface;
+        Func<object, bool>? isPixelRenderer = _isPixelRenderer;
         Func<object, int>? getLayer = _getPixelLayer;
         Action<object, SpriteBatch>? renderPrim = _renderPixelatedPrimitives;
         Func<object, RenderTarget2D>? getRt = _getManagedRtTarget;
-        if (iface is null || getLayer is null || renderPrim is null || getRt is null)
+        if (iface is null || isPixelRenderer is null || getLayer is null || renderPrim is null || getRt is null)
         {
             orig(self, checkOrig);
             return;
@@ -115,50 +164,91 @@ internal static partial class LuminancePerfPatch
         PixelLayerLists[2].Clear();
         PixelLayerLists[3].Clear();
 
+        bool anyQueued = false;
+        bool[] projMask = _pixelProjMask;
+        int projMaskLen = projMask.Length;
         Projectile[] projectiles = Main.projectile;
         int projLen = Math.Min(Main.maxProjectiles, projectiles.Length);
         for (int i = 0; i < projLen; i++)
         {
             Projectile p = projectiles[i];
-            if (p is not null && p.active)
+            if (p is null || !p.active)
             {
-                ModProjectile? mp = p.ModProjectile;
-                if (mp is not null && iface.IsInstanceOfType(mp))
-                {
-                    int layer = getLayer(mp);
-                    if ((uint)layer > 3u) layer = 3;
-                    PixelLayerLists[layer].Add(mp);
-                }
+                continue;
+            }
+
+            int type = p.type;
+            if ((uint)type < (uint)projMaskLen && !projMask[type])
+            {
+                continue;
+            }
+
+            ModProjectile? mp = p.ModProjectile;
+            if (mp is not null && isPixelRenderer(mp))
+            {
+                int layer = getLayer(mp);
+                if ((uint)layer > 3u) layer = 3;
+                PixelLayerLists[layer].Add(mp);
+                anyQueued = true;
             }
         }
 
+        bool[] npcMask = _pixelNpcMask;
+        int npcMaskLen = npcMask.Length;
         NPC[] npcs = Main.npc;
         int npcLen = Math.Min(Main.maxNPCs, npcs.Length);
         for (int i = 0; i < npcLen; i++)
         {
             NPC n = npcs[i];
-            if (n is not null && n.active)
+            if (n is null || !n.active)
             {
-                ModNPC? mn = n.ModNPC;
-                if (mn is not null && iface.IsInstanceOfType(mn))
-                {
-                    int layer = getLayer(mn);
-                    if ((uint)layer > 3u) layer = 3;
-                    PixelLayerLists[layer].Add(mn);
-                }
+                continue;
+            }
+
+            int type = n.type;
+            if ((uint)type < (uint)npcMaskLen && !npcMask[type])
+            {
+                continue;
+            }
+
+            ModNPC? mn = n.ModNPC;
+            if (mn is not null && isPixelRenderer(mn))
+            {
+                int layer = getLayer(mn);
+                if ((uint)layer > 3u) layer = 3;
+                PixelLayerLists[layer].Add(mn);
+                anyQueued = true;
             }
         }
 
+        Queue<Action>? q0 = _pixelCustomActions?[PixelLayerKeys[0]!] as Queue<Action>;
+        Queue<Action>? q1 = _pixelCustomActions?[PixelLayerKeys[1]!] as Queue<Action>;
+        Queue<Action>? q2 = _pixelCustomActions?[PixelLayerKeys[2]!] as Queue<Action>;
+        Queue<Action>? q3 = _pixelCustomActions?[PixelLayerKeys[3]!] as Queue<Action>;
+        if (!anyQueued &&
+            (q0 is null || q0.Count == 0) &&
+            (q1 is null || q1.Count == 0) &&
+            (q2 is null || q2.Count == 0) &&
+            (q3 is null || q3.Count == 0))
+        {
+            PixelLayerHasContent[0] = false;
+            PixelLayerHasContent[1] = false;
+            PixelLayerHasContent[2] = false;
+            PixelLayerHasContent[3] = false;
+            checkOrig();
+            return;
+        }
+
         GraphicsDevice gd = Main.instance.GraphicsDevice;
-        RenderTargetBinding[]? saved = DeviceRenderTargetCountRef(gd) > 0 ? gd.GetRenderTargets() : null;
+        RenderTargetBinding[]? saved = null;
         bool swappedAny = false;
         _setPixelCurrentlyRendering!(true);
         try
         {
-            DrawPixelLayerIfNonEmpty(0, _getPixelTargetBeforeNpcs!(), PixelLayerLists[0], _pixelCustomActions?[PixelLayerKeys[0]!] as Queue<Action>, renderPrim, getRt, ref swappedAny);
-            DrawPixelLayerIfNonEmpty(1, _getPixelTargetAfterNpcs!(), PixelLayerLists[1], _pixelCustomActions?[PixelLayerKeys[1]!] as Queue<Action>, renderPrim, getRt, ref swappedAny);
-            DrawPixelLayerIfNonEmpty(2, _getPixelTargetBeforeProjs!(), PixelLayerLists[2], _pixelCustomActions?[PixelLayerKeys[2]!] as Queue<Action>, renderPrim, getRt, ref swappedAny);
-            DrawPixelLayerIfNonEmpty(3, _getPixelTargetAfterProjs!(), PixelLayerLists[3], _pixelCustomActions?[PixelLayerKeys[3]!] as Queue<Action>, renderPrim, getRt, ref swappedAny);
+            DrawPixelLayerIfNonEmpty(0, _getPixelTargetBeforeNpcs!(), PixelLayerLists[0], q0, renderPrim, getRt, ref swappedAny, ref saved);
+            DrawPixelLayerIfNonEmpty(1, _getPixelTargetAfterNpcs!(), PixelLayerLists[1], q1, renderPrim, getRt, ref swappedAny, ref saved);
+            DrawPixelLayerIfNonEmpty(2, _getPixelTargetBeforeProjs!(), PixelLayerLists[2], q2, renderPrim, getRt, ref swappedAny, ref saved);
+            DrawPixelLayerIfNonEmpty(3, _getPixelTargetAfterProjs!(), PixelLayerLists[3], q3, renderPrim, getRt, ref swappedAny, ref saved);
         }
         finally
         {
@@ -180,7 +270,8 @@ internal static partial class LuminancePerfPatch
         Queue<Action>? manualQueue,
         Action<object, SpriteBatch> renderPrim,
         Func<object, RenderTarget2D> getRt,
-        ref bool swappedAny)
+        ref bool swappedAny,
+        ref RenderTargetBinding[]? savedTargets)
     {
         PixelLayerHasContent[layerIdx] = false;
         int rCount = renderers.Count;
@@ -198,7 +289,14 @@ internal static partial class LuminancePerfPatch
         RenderTarget2D? rt = getRt(managedRt);
         if (rt is null || rt.IsDisposed || rt.IsContentLost) return;
         GraphicsDevice gd = Main.graphics.GraphicsDevice;
-        swappedAny = true;
+        if (!swappedAny)
+        {
+            swappedAny = true;
+            if (DeviceRenderTargetCountRef(gd) > 0)
+            {
+                savedTargets = gd.GetRenderTargets();
+            }
+        }
         gd.SetRenderTarget(rt);
         gd.Clear(Color.Transparent);
 

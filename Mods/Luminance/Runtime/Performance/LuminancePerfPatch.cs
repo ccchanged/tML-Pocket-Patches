@@ -82,6 +82,9 @@ internal static partial class LuminancePerfPatch
     private static readonly List<object>[] PixelLayerLists = { new(16), new(16), new(16), new(16) };
     private static readonly bool[] PixelLayerHasContent = new bool[4];
     private static Type? _pixelRendererInterface;
+    private static Func<object, bool>? _isPixelRenderer;
+    private static bool[] _pixelProjMask = Array.Empty<bool>();
+    private static bool[] _pixelNpcMask = Array.Empty<bool>();
     private static Func<object, int>? _getPixelLayer;
     private static Action<object, SpriteBatch>? _renderPixelatedPrimitives;
     private static Func<object?>? _getPixelTargetBeforeNpcs;
@@ -117,7 +120,7 @@ internal static partial class LuminancePerfPatch
     private static Action<object, int, int>? _recreateRt;
     private static Func<object, RenderTarget2D>? _getManagedRtTarget;
     private static IList? _managedTargetsList;
-    private static FieldInfo? _rtUpdateEventField;
+    private static Func<Delegate?>? _getRtUpdateEvent;
     private static Action<Delegate>? _invokeRtUpdateEvent;
 
     // ---- PrimitiveRenderer ring-buffer & trail scratch state ----
@@ -467,6 +470,9 @@ internal static partial class LuminancePerfPatch
         }
 
         _pixelRendererInterface = null;
+        _isPixelRenderer = null;
+        _pixelProjMask = Array.Empty<bool>();
+        _pixelNpcMask = Array.Empty<bool>();
         _getPixelLayer = null;
         _renderPixelatedPrimitives = null;
         _getPixelTargetBeforeNpcs = null;
@@ -488,7 +494,7 @@ internal static partial class LuminancePerfPatch
         _recreateRt = null;
         _getManagedRtTarget = null;
         _managedTargetsList = null;
-        _rtUpdateEventField = null;
+        _getRtUpdateEvent = null;
         _invokeRtUpdateEvent = null;
 
         _getPrimVb = null;

@@ -47,6 +47,23 @@ internal static partial class CalamityPerfPatch
         return (Func<RenderTarget2D?>)dm.CreateDelegate(typeof(Func<RenderTarget2D?>));
     }
 
+    internal static Func<object, bool> CompileIsInstanceOf(Type targetType)
+    {
+        var dm = new DynamicMethod(
+            "Cal_IsInst_" + targetType.Name,
+            typeof(bool),
+            new[] { typeof(object) },
+            typeof(CalamityPerfPatch).Module,
+            skipVisibility: true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(EmitOpCodes.Ldarg_0);
+        il.Emit(EmitOpCodes.Isinst, targetType);
+        il.Emit(EmitOpCodes.Ldnull);
+        il.Emit(EmitOpCodes.Cgt_Un);
+        il.Emit(EmitOpCodes.Ret);
+        return (Func<object, bool>)dm.CreateDelegate(typeof(Func<object, bool>));
+    }
+
     private static Func<object, int> CompileInstanceIntGetter(Type ownerType, MethodInfo getter)
     {
         var dm = new DynamicMethod(

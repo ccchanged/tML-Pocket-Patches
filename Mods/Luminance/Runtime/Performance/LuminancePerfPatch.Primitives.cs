@@ -445,8 +445,13 @@ internal static partial class LuminancePerfPatch
                 float t = (float)i / denom;
                 float scaled = t * countMinus1;
                 int idx = (int)scaled;
+                int nextIdx = idx + 1;
+                if (nextIdx >= count)
+                {
+                    nextIdx = 0;
+                }
                 Vector2 a = _trailScratch[idx];
-                Vector2 b = _trailScratch[(idx + 1) % count];
+                Vector2 b = _trailScratch[nextIdx];
                 mainPos[posIdx++] = Vector2.Lerp(a, b, scaled % 0.99999f) - screenPos;
             }
 
@@ -532,8 +537,8 @@ internal static partial class LuminancePerfPatch
         {
             float t = (float)i / pointsToCreate;
             float scaled = t * lastIndexF;
-            float amount = scaled % 1f;
             int idx = (int)scaled;
+            float amount = scaled - idx;
             Vector2 v1 = _trailScratch[idx];
             Vector2 v2 = _trailScratch[idx + 1];
             Vector2 v0 = idx > 0 ? _trailScratch[idx - 1] : v1 * 2f - v2;

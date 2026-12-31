@@ -132,6 +132,18 @@ internal static partial class LuminancePerfPatch
         return dm.CreateDelegate<Action<object, T1, T2>>();
     }
 
+    internal static Func<object, bool> EmitIsInstanceOf(Type targetType)
+    {
+        var dm = new DynamicMethod($"Lum_IsInst_{targetType.Name}", typeof(bool), new[] { typeof(object) }, typeof(LuminancePerfPatch), true);
+        ILGenerator il = dm.GetILGenerator();
+        il.Emit(EmitOpCodes.Ldarg_0);
+        il.Emit(EmitOpCodes.Isinst, targetType);
+        il.Emit(EmitOpCodes.Ldnull);
+        il.Emit(EmitOpCodes.Cgt_Un);
+        il.Emit(EmitOpCodes.Ret);
+        return dm.CreateDelegate<Func<object, bool>>();
+    }
+
     private static Func<object, int> EmitInterfaceIntGetter(Type iface, MethodInfo getter)
     {
         var dm = new DynamicMethod($"Lum_IfaceInt_{getter.Name}", typeof(int), new[] { typeof(object) }, typeof(LuminancePerfPatch), true);

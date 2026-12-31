@@ -105,8 +105,8 @@ internal static partial class LuminancePerfPatch
         }
 
         bool swappedAny = false;
+        RenderTargetBinding[]? savedTargets = null;
         GraphicsDevice gd = Main.graphics.GraphicsDevice;
-        RenderTargetBinding[] savedTargets = gd.GetRenderTargets();
         SpriteBatch sb = Main.spriteBatch;
         Func<object, RenderTarget2D> getRt = _getManagedRtTarget!;
 
@@ -139,7 +139,14 @@ internal static partial class LuminancePerfPatch
                     if (layerRt is null) continue;
                     RenderTarget2D target = getRt(layerRt);
                     if (target is null || target.IsDisposed || target.IsContentLost) continue;
-                    swappedAny = true;
+                    if (!swappedAny)
+                    {
+                        swappedAny = true;
+                        if (DeviceRenderTargetCountRef(gd) > 0)
+                        {
+                            savedTargets = gd.GetRenderTargets();
+                        }
+                    }
                     gd.SetRenderTarget(target);
                     gd.Clear(Color.Transparent);
 
@@ -168,7 +175,11 @@ internal static partial class LuminancePerfPatch
         }
         finally
         {
-            if (swappedAny) gd.SetRenderTargets(savedTargets);
+            if (swappedAny)
+            {
+                if (savedTargets is null) gd.SetRenderTarget(null);
+                else gd.SetRenderTargets(savedTargets);
+            }
         }
     }
 

@@ -48,7 +48,8 @@ internal static partial class LuminancePerfPatch
                 return false;
             }
 
-            if (targetsField.GetValue(null) is not IList targetsList)
+            if (targetsField.GetValue(null) is not IList targetsList ||
+                !typeof(Delegate).IsAssignableFrom(updateEventField.FieldType))
             {
                 return false;
             }
@@ -63,7 +64,7 @@ internal static partial class LuminancePerfPatch
             _setRtTimeSinceLastUsage = EmitInstanceAction<int>(rtType, timeSetter);
             _recreateRt = EmitInstanceAction2<int, int>(rtType, recreateMethod);
             _managedTargetsList = targetsList;
-            _rtUpdateEventField = updateEventField;
+            _getRtUpdateEvent = EmitStaticFieldGetter<Delegate?>(updateEventField);
             _invokeRtUpdateEvent = EmitVoidDelegateInvoker(updateEventField.FieldType);
 
             created.Add(new Hook(targetGetter, (GetTargetHook)OnManagedRtGetTarget, order));
@@ -93,7 +94,7 @@ internal static partial class LuminancePerfPatch
 
     private static void OnHandleTargetUpdateLoop(Action<object, GameTime> orig, object self, GameTime gameTime)
     {
-        Delegate? updateEvent = _rtUpdateEventField?.GetValue(null) as Delegate;
+        Delegate? updateEvent = _getRtUpdateEvent?.Invoke();
         if (updateEvent is not null)
         {
             GraphicsDevice gd = Main.instance.GraphicsDevice;
