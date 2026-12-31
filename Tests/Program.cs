@@ -89,6 +89,7 @@ internal static class Program
         TestOverrideDispatch();
         TestFrameState();
         TestFancyLightingAndWarmupFixes();
+        TestLightMapSimdMixedAirSolidDecay();
         Console.WriteLine($"[Patches.Tests] ALL {_passed} CHECKS PASSED.");
         return 0;
     }
@@ -2636,6 +2637,151 @@ internal static class Program
                ReferenceEquals(shaderSnap[0].Effect, customEffect) &&
                ReferenceEquals(shaderSnap[0].Blend, BlendState.AlphaBlend),
             "Typed Calamity shader snapshotter must return only non-empty buckets.");
+    }
+
+    private static void TestLightMapSimdMixedAirSolidDecay()
+    {
+        const float air = 0.91f;
+        const float solid = 0.56f;
+        var water = new Vector3(0.88f, 0.96f, 1.015f);
+        var honey = new Vector3(0.75f, 0.7f, 0.6f);
+        var airVec = System.Runtime.Intrinsics.Vector128.Create(air);
+        var solidVec = System.Runtime.Intrinsics.Vector128.Create(solid);
+        var waterVec = System.Runtime.Intrinsics.Vector128.Create(water.X, water.Y, water.Z, 0f);
+        var honeyVec = System.Runtime.Intrinsics.Vector128.Create(honey.X, honey.Y, honey.Z, 0f);
+        var rng = new Terraria.Utilities.FastRandom(0x12345678u);
+
+        // 1. Exhaustive verification of SelectAirSolidDecay across all 16 4-lane Air/Solid combinations.
+        for (uint bits = 0; bits < 16u; bits++)
+        {
+            uint b0 = bits & 1u;
+            uint b1 = (bits >> 1) & 1u;
+            uint b2 = (bits >> 2) & 1u;
+            uint b3 = (bits >> 3) & 1u;
+            uint mask4 = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+            var selected = HotLoopPoolingPatch.SelectAirSolidDecay(mask4, airVec, solidVec);
+            Assert(BitConverter.SingleToInt32Bits(selected.GetElement(0)) == BitConverter.SingleToInt32Bits(b0 != 0u ? solid : air) &&
+                   BitConverter.SingleToInt32Bits(selected.GetElement(1)) == BitConverter.SingleToInt32Bits(b1 != 0u ? solid : air) &&
+                   BitConverter.SingleToInt32Bits(selected.GetElement(2)) == BitConverter.SingleToInt32Bits(b2 != 0u ? solid : air) &&
+                   BitConverter.SingleToInt32Bits(selected.GetElement(3)) == BitConverter.SingleToInt32Bits(b3 != 0u ? solid : air),
+                $"SelectAirSolidDecay mismatch for pattern 0x{bits:X}.");
+        }
+
+        // 2. Compare BlurFourRowsSimd (forward + reverse) against BlurLineSimd across all 16 Air/Solid patterns
+        // plus Water, Honey, and unknown mask modes.
+        const int width = 24;
+        const int height = 8;
+        var rowMask = new LightMaskMode[width * height];
+        var rowColorsRef = new Vector3[width * height];
+        var rowColorsSimd = new Vector3[width * height];
+
+        for (int x = 0; x < width; x++)
+        {
+            for (int y = 0; y < height; y++)
+            {
+                int idx = x * height + y;
+                LightMaskMode m;
+                if (x < 16)
+                {
+                    m = (((x >> (y & 3)) & 1) != 0) ? LightMaskMode.Solid : LightMaskMode.None;
+                }
+                else
+                {
+                    m = ((x + y) % 5) switch
+                    {
+                        0 => LightMaskMode.None,
+                        1 => LightMaskMode.Solid,
+                        2 => LightMaskMode.Water,
+                        3 => LightMaskMode.Honey,
+                        _ => (LightMaskMode)99,
+                    };
+                }
+
+                rowMask[idx] = m;
+                var c = (x == 0 || x == width - 1 || (x % 6 == 0 && y % 2 == 0))
+                    ? new Vector3(0.95f - y * 0.05f, 0.75f + (x & 3) * 0.04f, 0.65f + (y & 1) * 0.2f)
+                    : Vector3.Zero;
+                rowColorsRef[idx] = c;
+                rowColorsSimd[idx] = c;
+            }
+        }
+
+        for (int y = 0; y < height; y++)
+        {
+            HotLoopPoolingPatch.BlurLineSimd(rowColorsRef, rowMask, y, (width - 1) * height + y, height, airVec, solidVec, waterVec, honeyVec, rng);
+            HotLoopPoolingPatch.BlurLineSimd(rowColorsRef, rowMask, (width - 1) * height + y, y, -height, airVec, solidVec, waterVec, honeyVec, rng);
+        }
+
+        for (int y = 0; y < height; y += 4)
+        {
+            HotLoopPoolingPatch.BlurFourRowsSimd(rowColorsSimd, rowMask, y, (width - 1) * height + y, height, airVec, solidVec, air, solid, water, honey, rng);
+            HotLoopPoolingPatch.BlurFourRowsSimd(rowColorsSimd, rowMask, (width - 1) * height + y, y, -height, airVec, solidVec, air, solid, water, honey, rng);
+        }
+
+        for (int i = 0; i < rowColorsRef.Length; i++)
+        {
+            Assert(BitConverter.SingleToInt32Bits(rowColorsRef[i].X) == BitConverter.SingleToInt32Bits(rowColorsSimd[i].X) &&
+                   BitConverter.SingleToInt32Bits(rowColorsRef[i].Y) == BitConverter.SingleToInt32Bits(rowColorsSimd[i].Y) &&
+                   BitConverter.SingleToInt32Bits(rowColorsRef[i].Z) == BitConverter.SingleToInt32Bits(rowColorsSimd[i].Z),
+                $"BlurFourRowsSimd diverged from BlurLineSimd at index {i}: {rowColorsSimd[i]} vs {rowColorsRef[i]}.");
+        }
+
+        // 3. Compare BlurFourColumnsSimd (forward + reverse) against BlurLineSimd across all 16 Air/Solid patterns
+        // plus Water, Honey, and unknown mask modes.
+        const int colWidth = 4;
+        const int colHeight = 24;
+        var colMask = new LightMaskMode[colWidth * colHeight];
+        var colColorsRef = new Vector3[colWidth * colHeight];
+        var colColorsSimd = new Vector3[colWidth * colHeight];
+
+        for (int y = 0; y < colHeight; y++)
+        {
+            for (int x = 0; x < colWidth; x++)
+            {
+                int idx = x * colHeight + y;
+                LightMaskMode m;
+                if (y < 16)
+                {
+                    m = (((y >> x) & 1) != 0) ? LightMaskMode.Solid : LightMaskMode.None;
+                }
+                else
+                {
+                    m = ((x + y) % 5) switch
+                    {
+                        0 => LightMaskMode.None,
+                        1 => LightMaskMode.Solid,
+                        2 => LightMaskMode.Water,
+                        3 => LightMaskMode.Honey,
+                        _ => (LightMaskMode)99,
+                    };
+                }
+
+                colMask[idx] = m;
+                var c = (y == 0 || y == colHeight - 1 || (y % 5 == 0 && x % 2 == 1))
+                    ? new Vector3(0.9f - x * 0.08f, 0.8f, 0.5f + (y & 3) * 0.1f)
+                    : Vector3.Zero;
+                colColorsRef[idx] = c;
+                colColorsSimd[idx] = c;
+            }
+        }
+
+        for (int x = 0; x < colWidth; x++)
+        {
+            int colBase = x * colHeight;
+            HotLoopPoolingPatch.BlurLineSimd(colColorsRef, colMask, colBase, colBase + colHeight - 1, 1, airVec, solidVec, waterVec, honeyVec, rng);
+            HotLoopPoolingPatch.BlurLineSimd(colColorsRef, colMask, colBase + colHeight - 1, colBase, -1, airVec, solidVec, waterVec, honeyVec, rng);
+        }
+
+        HotLoopPoolingPatch.BlurFourColumnsSimd(colColorsSimd, colMask, 0, colHeight, 0, colHeight - 1, 1, air, solid, water, honey, rng);
+        HotLoopPoolingPatch.BlurFourColumnsSimd(colColorsSimd, colMask, 0, colHeight, colHeight - 1, 0, -1, air, solid, water, honey, rng);
+
+        for (int i = 0; i < colColorsRef.Length; i++)
+        {
+            Assert(BitConverter.SingleToInt32Bits(colColorsRef[i].X) == BitConverter.SingleToInt32Bits(colColorsSimd[i].X) &&
+                   BitConverter.SingleToInt32Bits(colColorsRef[i].Y) == BitConverter.SingleToInt32Bits(colColorsSimd[i].Y) &&
+                   BitConverter.SingleToInt32Bits(colColorsRef[i].Z) == BitConverter.SingleToInt32Bits(colColorsSimd[i].Z),
+                $"BlurFourColumnsSimd diverged from BlurLineSimd at index {i}: {colColorsSimd[i]} vs {colColorsRef[i]}.");
+        }
     }
 
     private static void Assert(bool condition, string message)

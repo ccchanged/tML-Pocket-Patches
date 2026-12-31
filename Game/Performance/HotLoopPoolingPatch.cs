@@ -72,6 +72,7 @@ public static class HotLoopPoolingPatch
     private static readonly ParallelForAction BlurRowsAction = BlurRowsRange;
 
     private static readonly Vector128<float> MinLightVec = Vector128.Create(LightBlurThreshold);
+    private static readonly Vector128<uint> MixedSolidBitMask = Vector128.Create(0x00000001u, 0x00000100u, 0x00010000u, 0x01000000u);
 
     private static readonly Stopwatch TileDrawStopwatch = new();
     private static readonly Stopwatch WallDrawStopwatch = new();
@@ -636,6 +637,13 @@ public static class HotLoopPoolingPatch
                             lightG = Vector128.Multiply(lightG, solidVec);
                             lightB = Vector128.Multiply(lightB, solidVec);
                         }
+                        else if (BitConverter.IsLittleEndian && (mask4 & 0xFEFEFEFEu) == 0u)
+                        {
+                            Vector128<float> decay = SelectAirSolidDecay(mask4, airVec, solidVec);
+                            lightR = Vector128.Multiply(lightR, decay);
+                            lightG = Vector128.Multiply(lightG, decay);
+                            lightB = Vector128.Multiply(lightB, decay);
+                        }
                         else
                         {
                             ResolveRowMaskDecay(m0, idx, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR0, out float dG0, out float dB0);
@@ -706,6 +714,13 @@ public static class HotLoopPoolingPatch
                 lightG = Vector128.Multiply(lightG, solidVec);
                 lightB = Vector128.Multiply(lightB, solidVec);
             }
+            else if (BitConverter.IsLittleEndian && (mask4 & 0xFEFEFEFEu) == 0u)
+            {
+                Vector128<float> decay = SelectAirSolidDecay(mask4, airVec, solidVec);
+                lightR = Vector128.Multiply(lightR, decay);
+                lightG = Vector128.Multiply(lightG, decay);
+                lightB = Vector128.Multiply(lightB, decay);
+            }
             else
             {
                 ResolveRowMaskDecay(m0, idx, airScalar, solidScalar, waterScalar, honeyScalar, random, out float dR0, out float dG0, out float dB0);
@@ -717,6 +732,16 @@ public static class HotLoopPoolingPatch
                 lightB = Vector128.Multiply(lightB, Vector128.Create(dB0, dB1, dB2, dB3));
             }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static Vector128<float> SelectAirSolidDecay(uint mask4, Vector128<float> airVec, Vector128<float> solidVec)
+    {
+        Vector128<uint> maskVec = Vector128.Create(mask4);
+        Vector128<uint> isSolid = AdvSimd.IsSupported
+            ? AdvSimd.CompareTest(maskVec, MixedSolidBitMask)
+            : Vector128.Equals(Vector128.BitwiseAnd(maskVec, MixedSolidBitMask), MixedSolidBitMask);
+        return Vector128.ConditionalSelect(isSolid.AsSingle(), solidVec, airVec);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -857,7 +882,7 @@ public static class HotLoopPoolingPatch
         }
     }
 
-    private static void BlurFourColumnsSimd(
+    internal static void BlurFourColumnsSimd(
         Vector3[] colors,
         LightMaskMode[] mask,
         int baseCol0,
@@ -925,17 +950,25 @@ public static class HotLoopPoolingPatch
             LightMaskMode m1 = Unsafe.Add(ref maskRef, i1);
             LightMaskMode m2 = Unsafe.Add(ref maskRef, i2);
             LightMaskMode m3 = Unsafe.Add(ref maskRef, i3);
-            if (((int)m0 | (int)m1 | (int)m2 | (int)m3) == 0)
+            uint b0 = (byte)m0;
+            uint b1 = (byte)m1;
+            uint b2 = (byte)m2;
+            uint b3 = (byte)m3;
+            uint maskOr = b0 | b1 | b2 | b3;
+            if (maskOr == 0u)
             {
                 lightR = Vector128.Multiply(lightR, airVec);
                 lightG = Vector128.Multiply(lightG, airVec);
                 lightB = Vector128.Multiply(lightB, airVec);
             }
-            else if (m0 == LightMaskMode.Solid && m1 == LightMaskMode.Solid && m2 == LightMaskMode.Solid && m3 == LightMaskMode.Solid)
+            else if ((maskOr & ~1u) == 0u)
             {
-                lightR = Vector128.Multiply(lightR, solidVec);
-                lightG = Vector128.Multiply(lightG, solidVec);
-                lightB = Vector128.Multiply(lightB, solidVec);
+                Vector128<float> decay = (b0 & b1 & b2 & b3) != 0u
+                    ? solidVec
+                    : SelectAirSolidDecay(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24), airVec, solidVec);
+                lightR = Vector128.Multiply(lightR, decay);
+                lightG = Vector128.Multiply(lightG, decay);
+                lightB = Vector128.Multiply(lightB, decay);
             }
             else
             {
